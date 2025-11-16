@@ -5,7 +5,7 @@ header('Content-Type: application/json');
 header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 header('Pragma: no-cache');
 
-$limit = isset($_GET['limit']) ? (int)$_GET['limit'] : 25;
+$limit = isset($_GET['limit']) ? (int)$_GET['limit'] : 60;
 $limit = max(1, min($limit, 100));
 
 try {
