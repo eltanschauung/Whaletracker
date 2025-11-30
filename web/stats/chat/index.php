@@ -316,6 +316,7 @@ async function refreshChat(options = {}) {
         }
         if (newMessages.length > 0) {
             const toAppend = [];
+            let alertCount = 0;
             newMessages.forEach(msg => {
                 const id = normalizeMessageId(msg);
                 if (id === null || chatMessageIds.has(id)) {
@@ -323,10 +324,15 @@ async function refreshChat(options = {}) {
                 }
                 chatMessageIds.add(id);
                 toAppend.push(msg);
+                if (msg && msg.alert !== 0 && msg.alert !== false) {
+                    alertCount++;
+                }
             });
             if (toAppend.length > 0) {
                 chatMessages = chatMessages.concat(toAppend);
-                incrementChatTitleCount(toAppend.length);
+                if (alertCount > 0) {
+                    incrementChatTitleCount(alertCount);
+                }
             }
             renderChat(chatMessages, {
                 forceScrollToBottom: options.forceScrollToBottom === true

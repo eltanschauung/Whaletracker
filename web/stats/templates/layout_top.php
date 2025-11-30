@@ -1,7 +1,7 @@
 <?php
 $pageTitle = $pageTitle ?? 'The Youkai Pound · WhaleTracker';
 $activePage = $activePage ?? 'cumulative';
-$navOnlineCount = $navOnlineCount ?? '0 / 32';
+$navOnlineCount = $navOnlineCount ?? 'Loading...';
 $tabRevision = $tabRevision ?? null;
 $tabRoutes = [
     ['key' => 'cumulative', 'desktop' => 'All Time Stats', 'mobile' => 'Stats', 'href' => '/stats/'],
