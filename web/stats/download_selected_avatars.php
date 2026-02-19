@@ -7,17 +7,30 @@ if (!defined('WT_STEAM_API_KEY') || WT_STEAM_API_KEY === '') {
     exit(1);
 }
 
-$targets = [
-    'ロリ中出し' => '76561190005849212',
-    'Yellow Dice' => '76561190014588079',
-    '76561190023370914' => '76561190023370914',
-    '76561190003965335' => '76561190003965335',
-    'Doom' => '76561190065590947',
-    'The Very Hungry Caterpillar' => '76561190065392296',
-    '76561190078391681' => '76561190078391681',
-    'Gangeral' => '76561190054651632',
-    'Palladion' => '76561190019684644',
-];
+$cliTargets = [];
+if (PHP_SAPI === 'cli') {
+    $argvCount = $_SERVER['argc'] ?? 0;
+    for ($i = 1; $i < $argvCount; $i++) {
+        $steamIdArg = trim((string)$_SERVER['argv'][$i]);
+        if ($steamIdArg !== '') {
+            $cliTargets[] = $steamIdArg;
+        }
+    }
+}
+
+$targets = !empty($cliTargets)
+    ? array_combine($cliTargets, $cliTargets)
+    : [
+        'ロリ中出し' => '76561190005849212',
+        'Yellow Dice' => '76561190014588079',
+        '76561190023370914' => '76561190023370914',
+        '76561190003965335' => '76561190003965335',
+        'Doom' => '76561190065590947',
+        'The Very Hungry Caterpillar' => '76561190065392296',
+        '76561190078391681' => '76561190078391681',
+        'Gangeral' => '76561190054651632',
+        'Palladion' => '76561190019684644',
+    ];
 
 function wt_fetch_profile_direct(string $steamId): ?array
 {
