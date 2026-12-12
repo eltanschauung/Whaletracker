@@ -10,7 +10,7 @@ use crate::{
 use mysql::{params, prelude::Queryable, Pool, PooledConn};
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
         Arc,
     },
     thread,
@@ -118,18 +118,31 @@ const RANKED_MAPS: &[&str] = &[
 pub struct PointsCache {
     pool: Pool,
     cfg: Config,
-    pending: AtomicBool,
+    pending: AtomicU8,
     max_wait: Duration,
+    map_debounce: Duration,
 }
+
+const CLEAN: u8 = 0;
+const ROUND: u8 = 1;
+const FINALIZE: u8 = 2;
 
 type CacheState = (u8, u64, u64, u64, u64);
 
-fn read_state(conn: &mut PooledConn) -> Result<Option<CacheState>, String> {
+fn read_state(conn: &mut PooledConn) -> Result<Option<(CacheState, bool)>, String> {
     conn.query_first(
         "SELECT dirty, dirty_updated_at, dirty_generation, dirty_since, \
-         CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS UNSIGNED) \
+         CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS UNSIGNED), \
+         COALESCE(last_reason = 'match_finalize', 0) \
          FROM whaletracker_points_cache_state WHERE cache_key = 'global' LIMIT 1"
-    ).map_err(|err| err.to_string())
+    ).map(|row| row.map(|(dirty, updated, generation, since, now, finalized)|
+        ((dirty, updated, generation, since, now), finalized))).map_err(|err| err.to_string())
+}
+
+fn due(state: Option<(CacheState, bool)>, round_ms: u64, map_ms: u64, max_wait_ms: u64) -> Option<u64> {
+    let (state, finalized) = state?;
+    let delay = if finalized { map_ms.max(round_ms) } else { round_ms };
+    eligible_generation(Some(state), delay, max_wait_ms)
 }
 
 fn eligible_generation(state: Option<CacheState>, debounce_ms: u64, max_wait_ms: u64) -> Option<u64> {
@@ -147,29 +160,32 @@ impl PointsCache {
         Arc::new(Self {
             pool,
             cfg,
-            pending: AtomicBool::new(true),
+            pending: AtomicU8::new(ROUND),
+            map_debounce: Duration::from_millis(
+                number("WT_POINTS_CACHE_MAP_DEBOUNCE_MS", 12_000).clamp(1, 3_600_000),
+            ),
             max_wait: Duration::from_millis(
                 number("WT_POINTS_CACHE_MAX_WAIT_MS", 30_000).clamp(1, 3_600_000),
             ),
         })
     }
 
-    pub fn mark_dirty(&self) {
-        // No database/network operation on a write-completion path. swap(false)
-        // in the worker cannot erase an invalidation arriving during its write.
-        self.pending.store(true, Ordering::Release);
+    pub fn mark_dirty(&self, finalized: bool) {
+        // A coalesced round marker must not shorten the map-change grace period.
+        self.pending.fetch_max(if finalized { FINALIZE } else { ROUND }, Ordering::Release);
     }
 
     pub fn worker_loop(self: Arc<Self>) {
         let mut last_touch: Option<Instant> = None;
         loop {
             if last_touch.is_none_or(|last| last.elapsed() >= self.cfg.cache_touch)
-                && self.pending.swap(false, Ordering::AcqRel)
+                && self.pending.load(Ordering::Acquire) != CLEAN
             {
-                match self.persist_invalidation() {
+                let reason = self.pending.swap(CLEAN, Ordering::AcqRel);
+                match self.persist_invalidation(reason) {
                     Ok(()) => last_touch = Some(Instant::now()),
                     Err(err) => {
-                        self.pending.store(true, Ordering::Release);
+                        self.pending.fetch_max(reason, Ordering::Release);
                         eprintln!("[points-cache] invalidation retained after error: {err}");
                     }
                 }
@@ -183,31 +199,35 @@ impl PointsCache {
         }
     }
 
-    fn persist_invalidation(&self) -> Result<(), String> {
+    fn persist_invalidation(&self, reason: u8) -> Result<(), String> {
         let mut conn = connection(&self.pool)?;
-        conn.query_drop(
+        // Both listeners invalidate the same table but only the owner rebuilds.
+        conn.exec_drop(
             "INSERT INTO whaletracker_points_cache_state \
              (cache_key, dirty, dirty_updated_at, last_reason, last_rebuilt_at, dirty_generation, dirty_since) \
-             VALUES ('global', 1, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS UNSIGNED), 'match_finalize', 0, 1, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS UNSIGNED)) \
+             VALUES ('global', 1, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS UNSIGNED), ?, 0, 1, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS UNSIGNED)) \
              ON DUPLICATE KEY UPDATE \
+             last_reason = IF(dirty = 1 AND last_reason = 'match_finalize', last_reason, VALUES(last_reason)), \
              dirty_since = CASE WHEN dirty = 0 OR dirty_since = 0 THEN VALUES(dirty_updated_at) ELSE dirty_since END, \
              dirty = 1, dirty_updated_at = VALUES(dirty_updated_at), \
-             last_reason = VALUES(last_reason), dirty_generation = dirty_generation + 1"
+             dirty_generation = dirty_generation + 1",
+            (if reason == FINALIZE { "match_finalize" } else { "round_end" },),
         ).map_err(|err| err.to_string())
     }
 
     fn poll_and_rebuild(&self) -> Result<(), String> {
         let mut conn = connection(&self.pool)?;
         let debounce_ms = self.cfg.cache_debounce.as_millis() as u64;
+        let map_ms = self.map_debounce.as_millis() as u64;
         let max_wait_ms = self.max_wait.as_millis() as u64;
         // A hint only: never retain a negative result beyond this poll.
-        if eligible_generation(read_state(&mut conn)?, debounce_ms, max_wait_ms).is_none() {
+        if due(read_state(&mut conn)?, debounce_ms, map_ms, max_wait_ms).is_none() {
             return Ok(());
         }
         with_named_lock(conn, "wt-points-cache", 0, |conn| {
             // Every decision field, including database time, must be read again
             // after locking: another owner or writer may have changed the state.
-            let Some(generation) = eligible_generation(read_state(conn)?, debounce_ms, max_wait_ms)
+            let Some(generation) = due(read_state(conn)?, debounce_ms, map_ms, max_wait_ms)
                 else { return Ok(()); };
 
             self.rebuild(conn)?;
@@ -247,6 +267,9 @@ fn build_insert_sql(now: u64) -> String {
         .collect::<Vec<_>>()
         .join(", ");
 
+    // MariaDB expands each reference to scored into a separate history scan.
+    // Keep both eligibility groups in one window, and materialize the small
+    // color table in the target collation so the final join can use a key.
     format!(
         "INSERT INTO whaletracker_points_cache_build \
          (steamid, points, rank, name_color, updated_at, matches_used, rolling_kills, rolling_deaths, window_started_at, window_ended_at) \
@@ -286,22 +309,21 @@ fn build_insert_sql(now: u64) -> String {
                              THEN {expr} ELSE 0 END AS points \
              FROM aggregates a\
          ), ranked AS (\
-             SELECT steamid, \
-                    ROW_NUMBER() OVER (ORDER BY points DESC, steamid ASC) AS rank \
-             FROM scored \
-             WHERE matches_used >= {min_matches}\
+             SELECT scored.*, CASE WHEN matches_used >= {min_matches} THEN \
+                    ROW_NUMBER() OVER (PARTITION BY (matches_used >= {min_matches}) \
+                                       ORDER BY points DESC, steamid ASC) ELSE 0 END AS rank \
+             FROM scored\
          ) \
-         SELECT w.steamid, COALESCE(s.points, 0), COALESCE(r.rank, 0), \
+         SELECT w.steamid, COALESCE(s.points, 0), COALESCE(s.rank, 0), \
                 COALESCE(NULLIF(f.color COLLATE utf8mb4_uca1400_ai_ci, ''), \
                          COALESCE(NULLIF(c.name_color, ''), 'gold')), \
                 {now}, COALESCE(s.matches_used, 0), \
                 COALESCE(s.kills, 0), COALESCE(s.deaths, 0), \
                 COALESCE(s.window_started_at, 0), COALESCE(s.window_ended_at, 0) \
          FROM whaletracker w \
-         LEFT JOIN scored s ON s.steamid = w.steamid \
-         LEFT JOIN ranked r ON r.steamid = w.steamid \
-         LEFT JOIN filters_namecolors f \
-                ON f.steamid COLLATE utf8mb4_uca1400_ai_ci = w.steamid \
+         LEFT JOIN ranked s ON s.steamid = w.steamid \
+         LEFT JOIN (SELECT DISTINCT steamid COLLATE utf8mb4_uca1400_ai_ci AS steamid, color \
+                    FROM filters_namecolors) f ON f.steamid = w.steamid \
          LEFT JOIN whaletracker_points_cache c ON c.steamid = w.steamid",
         min_duration = RANK_MIN_MATCH_DURATION,
         min_kills_assists = RANK_MIN_KILLS_ASSISTS,
@@ -315,6 +337,15 @@ fn build_insert_sql(now: u64) -> String {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn only_map_finalization_gets_extra_grace_and_max_wait_still_wins() {
+        let check = |is_map, now, since| due(Some(((1, 10_000, 7, since, now), is_map)), 3000, 12_000, 30_000);
+        assert_eq!(check(false, 13_000, 10_000), Some(7));
+        assert_eq!(check(true, 21_999, 10_000), None);
+        assert_eq!(check(true, 22_000, 10_000), Some(7));
+        assert_eq!(due(Some(((1, 30_999, 8, 1000, 31_000), true)), 3000, 12_000, 30_000), Some(8));
+    }
 
     #[test]
     fn eligibility_boundaries_preserve_debounce_and_max_wait() {

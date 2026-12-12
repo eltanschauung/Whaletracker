@@ -231,7 +231,7 @@ class ExtractedCacheSqlTests(unittest.TestCase):
         self.db.create_collation('utf8mb4_uca1400_ai_ci',lambda a,b:(a.casefold()>b.casefold())-(a.casefold()<b.casefold()))
         self.db.executescript('''CREATE TABLE whaletracker (steamid TEXT PRIMARY KEY,cached_personaname TEXT);
 CREATE TABLE filters_namecolors (steamid TEXT PRIMARY KEY,color TEXT);
-CREATE TABLE whaletracker_logs (log_id TEXT PRIMARY KEY,map TEXT,started_at INTEGER,ended_at INTEGER,duration INTEGER,finalized INTEGER);
+CREATE TABLE whaletracker_logs (log_id TEXT PRIMARY KEY,map TEXT,started_at INTEGER,ended_at INTEGER,duration INTEGER,finalized INTEGER,points_snapshot_at INTEGER);
 CREATE TABLE whaletracker_log_players (log_id TEXT,steamid TEXT,kills INTEGER,deaths INTEGER,assists INTEGER,damage INTEGER,healing INTEGER,total_ubers INTEGER);
 CREATE TABLE whaletracker_points_cache (steamid TEXT PRIMARY KEY,points INTEGER,rank INTEGER,name_color TEXT,updated_at INTEGER,matches_used INTEGER,rolling_kills INTEGER,rolling_deaths INTEGER,window_started_at INTEGER,window_ended_at INTEGER);
 CREATE TABLE whaletracker_points_cache_build (steamid TEXT PRIMARY KEY,points INTEGER,rank INTEGER,name_color TEXT,updated_at INTEGER,matches_used INTEGER,rolling_kills INTEGER,rolling_deaths INTEGER,window_started_at INTEGER,window_ended_at INTEGER);''')
@@ -245,7 +245,7 @@ CREATE TABLE whaletracker_points_cache_build (steamid TEXT PRIMARY KEY,points IN
         self.db.execute('INSERT INTO whaletracker VALUES (?,?)',(id,id))
         for n in range(matches):
             log_id=f'{id}-{n}'
-            self.db.execute('INSERT INTO whaletracker_logs VALUES (?,?,?,?,?,1)',
+            self.db.execute('INSERT INTO whaletracker_logs VALUES (?,?,?,?,?,1,0)',
                 (log_id,map_name,1000+n,2000+n,duration))
             self.db.execute('INSERT INTO whaletracker_log_players VALUES (?,?,?,?,?,?,?,?)',
                 (log_id,id,k,d,a,dmg,h,u))

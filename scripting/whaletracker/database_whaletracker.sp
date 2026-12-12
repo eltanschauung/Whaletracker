@@ -400,9 +400,37 @@ void LoadClientOnlineSnapshot(int client)
     g_hDatabase.Query(WhaleTracker_LoadOnlineSnapshotCallback, query, GetClientUserId(client));
 }
 
+// A reconnect can arrive before the final map-end batch is acknowledged.
+// Share one bounded wait; never block srcds or strand clients on an outlet outage.
+static bool g_WaitingForMapSaves;
+
+void WhaleTracker_BeginMapLoadBarrier()
+{
+    g_WaitingForMapSaves = WhaleTracker_RustHasPendingWrites() || WhaleTracker_RustHasLocalWork();
+    if (g_WaitingForMapSaves)
+    {
+        CreateTimer(0.1, WhaleTracker_CheckMapSaves, GetTime() + 5, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+    }
+}
+
+public Action WhaleTracker_CheckMapSaves(Handle timer, int deadline)
+{
+    if (WhaleTracker_RustHasPendingWrites() || WhaleTracker_RustHasLocalWork())
+    {
+        if (GetTime() < deadline) return Plugin_Continue;
+        LogMessage("[WhaleTracker] Previous saves still pending; releasing client loads after timeout.");
+    }
+    g_WaitingForMapSaves = false;
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (IsClientInGame(i)) RequestClientStateLoads(i);
+    }
+    return Plugin_Stop;
+}
+
 public void RequestClientStateLoads(int client)
 {
-    if (!IsValidClient(client) || IsFakeClient(client))
+    if (g_WaitingForMapSaves || !IsValidClient(client) || IsFakeClient(client))
     {
         return;
     }

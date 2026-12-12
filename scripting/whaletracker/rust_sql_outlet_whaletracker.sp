@@ -33,7 +33,9 @@ ConVar g_hRustSqlAuthToken;
 ConVar g_hRustSqlDebug;
 Socket g_hRustSqlSocket = null;
 ArrayList g_hRustSqlQueue = null;
-ArrayList g_hRustSqlInflight = null;
+// The unacknowledged prefix stays in place. Only a successful ACK advances the head.
+int g_iRustSqlHead;
+int g_iRustSqlInflightCount;
 Handle g_hRustSqlFlushTimer = null;
 Handle g_hRustSqlReconnectTimer = null;
 bool g_bRustSqlConnecting;
@@ -71,8 +73,7 @@ bool WhaleTracker_UseRustSqlOutlet()
 
 bool WhaleTracker_RustHasPendingWrites()
 {
-    return (g_hRustSqlQueue != null && g_hRustSqlQueue.Length > 0)
-        || (g_hRustSqlInflight != null && g_hRustSqlInflight.Length > 0);
+    return g_hRustSqlQueue != null && g_hRustSqlQueue.Length > g_iRustSqlHead;
 }
 
 // Called by the patched local save helpers. Unknown remote outcomes hold the
@@ -90,7 +91,6 @@ bool WhaleTracker_RustHasLocalWork()
 void WhaleTracker_RustEnsureQueues()
 {
     if (g_hRustSqlQueue == null) { g_hRustSqlQueue = new ArrayList(sizeof(WTRustWrite)); }
-    if (g_hRustSqlInflight == null) { g_hRustSqlInflight = new ArrayList(sizeof(WTRustWrite)); }
 }
 
 void WhaleTracker_RustCancelTimer(Handle &timer)
@@ -129,7 +129,17 @@ public void WhaleTracker_RustInit()
 {
     g_hRustSqlOutletEnabled = CreateConVar("sm_whaletracker_rust_sql_outlet", "1", "Enable Rust outlet; drain pending work before changing.", _, true, 0.0, true, 1.0);
     g_hRustSqlHost = CreateConVar("sm_whaletracker_rust_host", "127.0.0.1", "Rust SQL outlet host");
-    g_hRustSqlPort = CreateConVar("sm_whaletracker_rust_port", "28017", "Rust SQL outlet port", _, true, 1.0, true, 65535.0);
+    // The two instances share AutoExecConfig. Select MGE's listener before
+    // the first map-start writes, not halfway through a pending batch.
+    g_hRustSqlPort = CreateConVar("sm_whaletracker_rust_port", g_iHostPort == 27016 ? "28018" : "28017",
+        "Rust SQL outlet port (set in the instance config)", FCVAR_DONTRECORD, true, 1.0, true, 65535.0);
+    // CreateConVar adopts the old handle on hot reload, including its default.
+    if (!(g_hRustSqlPort.Flags & FCVAR_DONTRECORD))
+    {
+        g_hRustSqlPort.Flags |= FCVAR_DONTRECORD;
+        if (g_iHostPort == 27016 && g_hRustSqlPort.IntValue == 28017)
+            g_hRustSqlPort.IntValue = 28018;
+    }
     g_hRustSqlQueueMax = CreateConVar("sm_whaletracker_rust_queue_max", "4096", "Maximum Rust-owned writes, including unacknowledged writes; overflow uses the ordered local queue.", _, true, 1.0, true, 65536.0);
     g_hRustSqlBatchMax = CreateConVar("sm_whaletracker_rust_batch_max", "64", "Maximum writes per batch", _, true, 1.0, true, 256.0);
     g_hRustSqlServerId = CreateConVar("sm_whaletracker_rust_server_id", "", "Optional hello identity");
@@ -171,7 +181,7 @@ public void WhaleTracker_RustEndpointChanged(ConVar convar, const char[] oldValu
 public Action WhaleTracker_RustStatusCommand(int client, int args)
 {
     ReplyToCommand(client, "Rust: queued=%d inflight=%d batch=%d hello=%d draining=%d; local: queued=%d executing=%d",
-        g_hRustSqlQueue.Length, g_hRustSqlInflight.Length, g_iRustSqlInflightBatchId,
+        g_hRustSqlQueue.Length - g_iRustSqlHead - g_iRustSqlInflightCount, g_iRustSqlInflightCount, g_iRustSqlInflightBatchId,
         g_bRustSqlHelloReady, g_bRustSqlDraining, g_SaveQueue != null ? g_SaveQueue.Length : 0, g_PendingSaveQueries);
     return Plugin_Handled;
 }
@@ -205,7 +215,7 @@ bool WhaleTracker_RustQueueWrite(const char[] query, const char[] fieldsJson, in
     if ((!g_bRustSqlConnected || !g_bRustSqlHelloReady) && !WhaleTracker_RustHasPendingWrites()) { return false; }
     WhaleTracker_RustEnsureQueues();
     if (!query[0] || strlen(query) >= SAVE_QUERY_MAXLEN || strlen(fieldsJson) >= SAVE_QUERY_MAXLEN) { return false; }
-    int owned = g_hRustSqlQueue.Length + g_hRustSqlInflight.Length;
+    int owned = g_hRustSqlQueue.Length - g_iRustSqlHead;
     if (owned >= g_hRustSqlQueueMax.IntValue)
     {
         if (GetEngineTime() >= g_fRustSqlPressureLogAt)
@@ -226,33 +236,36 @@ bool WhaleTracker_RustQueueWrite(const char[] query, const char[] fieldsJson, in
     return true;
 }
 
-void WhaleTracker_RustClearInflight()
-{
-    g_bRustSqlAwaitingAck = false;
-    g_iRustSqlInflightBatchId = 0;
-    if (g_hRustSqlInflight != null) { g_hRustSqlInflight.Clear(); }
-}
-
 void WhaleTracker_RustRequeueInflight()
 {
     g_bRustSqlAwaitingAck = false;
     g_iRustSqlInflightBatchId = 0;
-    if (g_hRustSqlInflight == null || g_hRustSqlInflight.Length == 0) { return; }
-    int prefix = g_hRustSqlInflight.Length;
-    int queued = g_hRustSqlQueue.Length;
-    g_hRustSqlQueue.Resize(queued + prefix);
-    WTRustWrite record;
-    for (int i = queued - 1; i >= 0; i--)
+    g_iRustSqlInflightCount = 0;
+}
+
+void WhaleTracker_RustCommitInflight()
+{
+    g_iRustSqlHead += g_iRustSqlInflightCount;
+    WhaleTracker_RustRequeueInflight();
+
+    int remaining = g_hRustSqlQueue.Length - g_iRustSqlHead;
+    if (!remaining)
     {
-        g_hRustSqlQueue.GetArray(i, record);
-        g_hRustSqlQueue.SetArray(i + prefix, record);
+        g_hRustSqlQueue.Clear();
+        g_iRustSqlHead = 0;
     }
-    for (int i = 0; i < prefix; i++)
+    else if (g_iRustSqlHead >= 32 && g_iRustSqlHead >= remaining)
     {
-        g_hRustSqlInflight.GetArray(i, record);
-        g_hRustSqlQueue.SetArray(i, record);
+        // Amortize compaction instead of shifting every 8 KiB record on each send.
+        WTRustWrite record;
+        for (int i = 0; i < remaining; i++)
+        {
+            g_hRustSqlQueue.GetArray(g_iRustSqlHead + i, record);
+            g_hRustSqlQueue.SetArray(i, record);
+        }
+        g_hRustSqlQueue.Resize(remaining);
+        g_iRustSqlHead = 0;
     }
-    g_hRustSqlInflight.Clear();
 }
 
 void WhaleTracker_RustDisconnectSocket()
@@ -411,12 +424,12 @@ void WhaleTracker_RustHandleBackendLine(const char[] line)
     {
         if (!g_bRustSqlAwaitingAck || !response.HasBatchId || response.BatchId != g_iRustSqlInflightBatchId) { return; }
         if (!response.HasAccepted || !response.HasExecuted || !response.HasDbErrors || response.DbErrors != 0
-            || response.Accepted != response.Executed || response.Accepted > g_hRustSqlInflight.Length)
+            || response.Accepted != response.Executed || response.Accepted > g_iRustSqlInflightCount)
         {
             WhaleTracker_RustProtocolFault();
             return;
         }
-        WhaleTracker_RustClearInflight();
+        WhaleTracker_RustCommitInflight();
         g_fRustSqlDeadline = 0.0;
         g_fRustSqlReconnectDelay = 2.0;
         if (!WhaleTracker_RustHasPendingWrites()) { RequestPumpSaveQueue(); }
@@ -447,7 +460,7 @@ public void WhaleTracker_RustFlushSqlBatch()
 {
     if (g_bShuttingDown || !WhaleTracker_UseRustSqlOutlet() || g_bRustSqlAwaitingAck) { return; }
     if (!g_bRustSqlConnected || !g_bRustSqlHelloReady || g_hRustSqlSocket == null) { WhaleTracker_RustConnectSocket(); return; }
-    if (g_hRustSqlQueue == null || g_hRustSqlQueue.Length == 0) { return; }
+    if (!WhaleTracker_RustHasPendingWrites()) { return; }
     char output[WT_RUST_SQL_MAX_BATCH_JSON], encoded[WT_RUST_RECORD_JSON_MAX];
     char sql[(SAVE_QUERY_MAXLEN * 2) + 1], eventId[385];
     int batchId = g_iRustSqlNextBatchId++;
@@ -455,7 +468,7 @@ public void WhaleTracker_RustFlushSqlBatch()
     int position = FormatEx(output, sizeof(output), "{\"type\":\"sql_batch\",\"batch_id\":%d,\"sent_at\":%d,\"writes\":[", batchId, GetTime());
     int count = 0;
     WTRustWrite record;
-    for (int i = 0; i < g_hRustSqlQueue.Length && count < g_hRustSqlBatchMax.IntValue; i++)
+    for (int i = g_iRustSqlHead; i < g_hRustSqlQueue.Length && count < g_hRustSqlBatchMax.IntValue; i++)
     {
         g_hRustSqlQueue.GetArray(i, record);
         WhaleTracker_RustJsonEscape(record.EventId, eventId, sizeof(eventId));
@@ -473,22 +486,15 @@ public void WhaleTracker_RustFlushSqlBatch()
         if (count > 0) { output[position++] = ','; }
         strcopy(output[position], sizeof(output) - position, encoded);
         position += length;
-        g_hRustSqlInflight.PushArray(record);
         count++;
     }
     if (count == 0) { LogError("[WhaleTracker] Queue head cannot fit an outlet frame; retained, not silently truncated."); return; }
     position += FormatEx(output[position], sizeof(output) - position, "]}\n");
-    int remaining = g_hRustSqlQueue.Length - count;
-    for (int i = 0; i < remaining; i++)
-    {
-        g_hRustSqlQueue.GetArray(i + count, record);
-        g_hRustSqlQueue.SetArray(i, record);
-    }
-    g_hRustSqlQueue.Resize(remaining);
+    g_iRustSqlInflightCount = count;
     g_iRustSqlInflightBatchId = batchId;
     g_bRustSqlAwaitingAck = true;
     g_fRustSqlDeadline = GetEngineTime() + WT_RUST_ACK_TIMEOUT;
-    // Ownership and queue removal precede any reentrant extension callback.
+    // Mark the prefix in flight before any reentrant extension callback.
     g_hRustSqlSocket.Send(output, position);
 }
 
@@ -508,14 +514,14 @@ public void WhaleTracker_RustShutdown()
     WTRustWrite record;
     if (g_hRustSqlQueue != null)
     {
-        for (int i = 0; i < g_hRustSqlQueue.Length; i++)
+        for (int i = g_iRustSqlHead; i < g_hRustSqlQueue.Length; i++)
         {
             g_hRustSqlQueue.GetArray(i, record);
             QueueLocalSaveQuery(record.Query, record.UserId, true);
         }
     }
     delete g_hRustSqlQueue;
-    delete g_hRustSqlInflight;
+    g_iRustSqlHead = 0;
     // Deferred local writes were enqueued after the remote writes.
     FlushSaveQueueSync();
 }

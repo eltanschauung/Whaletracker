@@ -398,6 +398,7 @@ public void OnMapStart()
     RefreshCurrentOnlineMapName();
     RefreshHostAddress();
     ClearOnlineStats();
+    WhaleTracker_BeginMapLoadBarrier();
     ResetMultikillAll();
     for (int i = 1; i <= MaxClients; i++)
     {
@@ -420,13 +421,14 @@ public void OnMapEnd()
     {
         if (IsValidClient(i) && !IsFakeClient(i))
         {
-            SaveClientStats(i, false, true, true);
+            SaveClientStats(i, false, true);
         }
     }
 
-    FlushSaveQueueSync();
+    // Both queues survive map changes. Only plugin shutdown needs synchronous saves.
     FinalizeCurrentMatch(false);
     WhaleTracker_RustFlushSqlBatch();
+    PumpSaveQueue();
 }
 
 public void OnPluginEnd()

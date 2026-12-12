@@ -289,15 +289,34 @@ fn validate_single_statement(sql: &str) -> Result<(), String> {
 }
 
 fn validate_log_player_write(sql: &str, first: Option<&str>) -> Result<(), String> {
-    let Some((columns, values)) = parse_insert_columns_values(sql, first) else {
+    let Some((columns, values, mut rest)) = parse_insert_columns_values(sql, first) else {
         return Ok(());
     };
-    let damage =
-        int_column(&columns, &values, "damage").ok_or("missing log-player damage column")?;
-    let damage_taken = int_column(&columns, &values, "damage_taken")
+    validate_log_player_row(&columns, &values)?;
+    // Batches share a column list. Walk tuple boundaries, not commas inside
+    // escaped names or the trailing ON DUPLICATE KEY UPDATE assignments.
+    while let Some(next) = rest.trim_start().strip_prefix(',') {
+        let tuple = next.trim_start();
+        if !tuple.starts_with('(') {
+            return Err("missing log-player row".into());
+        }
+        let end = matching_paren(tuple, 0).ok_or("unfinished log-player row")?;
+        let values = split_list(&tuple[1..end]);
+        if values.len() != columns.len() {
+            return Err("incorrect log-player column count".into());
+        }
+        validate_log_player_row(&columns, &values)?;
+        rest = &tuple[end + 1..];
+    }
+    Ok(())
+}
+
+fn validate_log_player_row(columns: &[String], values: &[String]) -> Result<(), String> {
+    let damage = int_column(columns, values, "damage").ok_or("missing log-player damage column")?;
+    let damage_taken = int_column(columns, values, "damage_taken")
         .ok_or("missing log-player damage_taken column")?;
     let playtime =
-        int_column(&columns, &values, "playtime").ok_or("missing log-player playtime column")?;
+        int_column(columns, values, "playtime").ok_or("missing log-player playtime column")?;
     if !is_log_rate_plausible(damage, playtime) || !is_log_rate_plausible(damage_taken, playtime) {
         return Err(format!("implausible log-player rate: damage={damage} damage_taken={damage_taken} playtime={playtime} max_dpm={MAX_LOG_DAMAGE_PER_MINUTE}"));
     }
@@ -314,10 +333,11 @@ pub fn is_log_rate_plausible(amount: i64, playtime: i64) -> bool {
     playtime > 0 && (amount as f64 * 60.0 / playtime as f64) <= MAX_LOG_DAMAGE_PER_MINUTE
 }
 
-fn parse_insert_columns_values(sql: &str, first: Option<&str>) -> Option<(Vec<String>, Vec<String>)> {
-    if !first
-        .is_some_and(|word| word == "insert" || word == "replace")
-    {
+fn parse_insert_columns_values<'a>(
+    sql: &'a str,
+    first: Option<&str>,
+) -> Option<(Vec<String>, Vec<String>, &'a str)> {
+    if !first.is_some_and(|word| word == "insert" || word == "replace") {
         return None;
     }
     let open = sql.find('(')?;
@@ -331,7 +351,7 @@ fn parse_insert_columns_values(sql: &str, first: Option<&str>) -> Option<(Vec<St
         .map(|column| column.trim().trim_matches('`').trim().to_ascii_lowercase())
         .collect::<Vec<_>>();
     let values = split_list(&sql[values_open + 1..values_close]);
-    (columns.len() == values.len()).then_some((columns, values))
+    (columns.len() == values.len()).then_some((columns, values, &sql[values_close + 1..]))
 }
 
 fn matching_paren(sql: &str, open: usize) -> Option<usize> {
@@ -472,6 +492,16 @@ mod tests {
         assert!(is_log_rate_plausible(3000, 60));
         assert!(validate_write("INSERT INTO whaletracker_log_players (damage, damage_taken, playtime) VALUES (2400, 1200, 120)").is_ok());
         assert!(validate_write("INSERT INTO `whaletracker_log_players` (damage, damage_taken, playtime) VALUES (4738, 0, 22)").is_err());
+    }
+    #[test]
+    fn validates_every_log_player_in_a_snapshot() {
+        let prefix = r"INSERT INTO whaletracker_log_players (personaname, damage, damage_taken, playtime) VALUES ('a\', (b)', 50, 60, 60), ";
+        let suffix =
+            " ON DUPLICATE KEY UPDATE damage = VALUES(damage), playtime = VALUES(playtime)";
+        assert!(validate_write(&format!("{prefix}('ö', 1, 2, 3){suffix}")).is_ok());
+        for bad in ["('b', 4738, 0, 22)", "('c', 0, 5, 0)", "('d', 1, 2)", ""] {
+            assert!(validate_write(&format!("{prefix}{bad}{suffix}")).is_err());
+        }
     }
     #[test]
     fn preview_does_not_split_utf8() {

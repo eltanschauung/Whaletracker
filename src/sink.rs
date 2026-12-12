@@ -282,7 +282,7 @@ impl SqlSink {
                     match result {
                         Ok(()) => {
                             if job.classification.invalidates_points {
-                                self.cache.mark_dirty();
+                                self.cache.mark_dirty(job.write.sql.trim_start().starts_with("/* wt_points_cache_finalize */"));
                             }
                             self.counters.executed.fetch_add(1, Ordering::Relaxed);
                             committed.push(batch.pop_front().expect("batch front exists"));

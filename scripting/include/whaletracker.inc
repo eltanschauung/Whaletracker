@@ -368,8 +368,6 @@ public Action Timer_UpdateOnlineStats(Handle timer, any data)
     int onlinePlayerCount = WhaleTracker_GetOnlinePlayerCount();
     int serverPlayerCount = onlinePlayerCount;
     int publicPlayerCount = onlinePlayerCount;
-    for (int viewer = 1; viewer <= MaxClients; viewer++)
-
     if (publicPlayerCount < 0) publicPlayerCount = 0;
     int visibleMax = WhaleTracker_GetCurrentServerCapacity();
 
@@ -450,6 +448,7 @@ public Action Timer_UpdateOnlineStats(Handle timer, any data)
 
     char escapedServerFlags[512];
     SQL_EscapeString(g_hDatabase, g_sServerFlags, escapedServerFlags, sizeof(escapedServerFlags));
+    char playerBatch[SAVE_QUERY_MAXLEN];
 
     for (int client = 1; client <= MaxClients; client++)
     {
@@ -469,8 +468,9 @@ public Action Timer_UpdateOnlineStats(Handle timer, any data)
 
         char name[MAX_NAME_LENGTH];
         ResolveMatchPlayerName(client, steamId, name, sizeof(name));
-        InsertPlayerLogRecord(snapshotData, steamId, name, now, false);
+        AppendPlayerLogRecord(playerBatch, snapshotData, steamId, name, now, false);
     }
+    FlushPlayerLogBatch(playerBatch, false);
 
     Format(query, sizeof(query), "DELETE FROM whaletracker_online WHERE last_update < %d", now - 20);
     QueueSaveQuery(query, 0, false);
@@ -1302,30 +1302,15 @@ void RefreshServerFlags()
     TrimString(g_sServerFlags);
 }
 
-void InsertPlayerLogRecord(const int data[MATCH_STAT_COUNT], const char[] steamId, const char[] name, int timestamp, bool forceSync)
-{
-    if (!WhaleTracker_ShouldUseMatchLogs())
-        return;
-
-    if (!g_sCurrentLogId[0] || steamId[0] == '\0')
-        return;
-
-    if (!IsValidMatchLogSnapshot(data))
-        return;
-
-    char escapedName[256];
-    EscapeSqlString(name, escapedName, sizeof(escapedName));
-
-    char query[SAVE_QUERY_MAXLEN];
-    Format(query, sizeof(query),
+// A batch never spans two snapshots or a log finalization marker.
+static const char LOG_PLAYERS_INSERT[] =
         "INSERT INTO whaletracker_log_players "
         ... "(log_id, steamid, personaname, kills, deaths, assists, damage, damage_taken, healing, headshots, backstabs, total_ubers, playtime, medic_drops, uber_drops, airshots, marketGardenHits, "
         ... "shots_shotguns, hits_shotguns, shots_scatterguns, hits_scatterguns, shots_pistols, hits_pistols, shots_rocketlaunchers, hits_rocketlaunchers, shots_grenadelaunchers, hits_grenadelaunchers, shots_stickylaunchers, hits_stickylaunchers, shots_snipers, hits_snipers, shots_revolvers, hits_revolvers, "
         ... "best_streak, best_ubers_life, is_admin, last_updated) "
-        ... "VALUES ('%s', '%s', '%s', %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, "
-        ... "%d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, "
-        ... "%d, %d, %d, %d) "
-        ... "ON DUPLICATE KEY UPDATE "
+        ... "VALUES ";
+static const char LOG_PLAYERS_UPDATE[] =
+        " ON DUPLICATE KEY UPDATE "
         ... "personaname = VALUES(personaname), "
         ... "kills = VALUES(kills), "
         ... "deaths = VALUES(deaths), "
@@ -1360,7 +1345,36 @@ void InsertPlayerLogRecord(const int data[MATCH_STAT_COUNT], const char[] steamI
         ... "best_streak = VALUES(best_streak), "
         ... "best_ubers_life = VALUES(best_ubers_life), "
         ... "is_admin = VALUES(is_admin), "
-        ... "last_updated = VALUES(last_updated)",
+        ... "last_updated = VALUES(last_updated)";
+
+static void FlushPlayerLogBatch(char batch[SAVE_QUERY_MAXLEN], bool forceSync)
+{
+    if (!batch[0]) return;
+    StrCat(batch, sizeof(batch), LOG_PLAYERS_UPDATE);
+    QueueSaveQuery(batch, 0, forceSync);
+    batch[0] = '\0';
+}
+
+void AppendPlayerLogRecord(char batch[SAVE_QUERY_MAXLEN], const int data[MATCH_STAT_COUNT], const char[] steamId, const char[] name, int timestamp, bool forceSync)
+{
+    if (!WhaleTracker_ShouldUseMatchLogs())
+        return;
+
+    if (!g_sCurrentLogId[0] || steamId[0] == '\0')
+        return;
+
+    if (!IsValidMatchLogSnapshot(data))
+        return;
+
+    char escapedName[256];
+    EscapeSqlString(name, escapedName, sizeof(escapedName));
+
+    // Room for the escaped name, log ID, SteamID and 34 signed cells.
+    char row[896];
+    int length = FormatEx(row, sizeof(row),
+        "('%s', '%s', '%s', %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, "
+        ... "%d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, "
+        ... "%d, %d, %d, %d)",
         g_sCurrentLogId,
         steamId,
         escapedName,
@@ -1399,7 +1413,15 @@ void InsertPlayerLogRecord(const int data[MATCH_STAT_COUNT], const char[] steamI
         data[MatchStat_IsAdmin],
         timestamp);
 
-    QueueSaveQuery(query, 0, forceSync);
+    if (strlen(batch) + 1 + length + sizeof(LOG_PLAYERS_UPDATE) > sizeof(batch))
+    {
+        FlushPlayerLogBatch(batch, forceSync);
+    }
+    if (!batch[0])
+        strcopy(batch, sizeof(batch), LOG_PLAYERS_INSERT);
+    else
+        StrCat(batch, sizeof(batch), ",");
+    StrCat(batch, sizeof(batch), row);
 }
 
 void NormalizeGamemodeForMap(const char[] mapName, char[] gamemode, int gamemodeLen)
@@ -1792,6 +1814,7 @@ void WhaleTracker_PublishRoundPointsSnapshot()
         RememberMatchPlayerName(g_MapStats[client].steamId, name);
     }
     StringMapSnapshot keys = snapshots.Snapshot();
+    char playerBatch[SAVE_QUERY_MAXLEN];
     int participants;
     for (int i = 0; i < keys.Length; i++)
     {
@@ -1800,9 +1823,10 @@ void WhaleTracker_PublishRoundPointsSnapshot()
         keys.GetKey(i, steamId, sizeof(steamId));
         if (!snapshots.GetArray(steamId, stats, MATCH_STAT_COUNT) || !IsValidMatchLogSnapshot(stats)) continue;
         ResolveMatchPlayerName(0, steamId, name, sizeof(name));
-        InsertPlayerLogRecord(stats, steamId, name, now, false);
+        AppendPlayerLogRecord(playerBatch, stats, steamId, name, now, false);
         participants++;
     }
+    FlushPlayerLogBatch(playerBatch, false);
     delete keys;
     delete snapshots;
     if (participants < 2) return;
@@ -2064,6 +2088,7 @@ void FinalizeCurrentMatch(bool shuttingDown)
         return;
     }
 
+    char playerBatch[SAVE_QUERY_MAXLEN];
     for (int i = 0; i < snap.Length; i++)
     {
         char steamId[STEAMID64_LEN];
@@ -2076,8 +2101,9 @@ void FinalizeCurrentMatch(bool shuttingDown)
         char name[MAX_NAME_LENGTH];
         ResolveMatchPlayerName(0, steamId, name, sizeof(name));
 
-        InsertPlayerLogRecord(data, steamId, name, endTime, shuttingDown);
+        AppendPlayerLogRecord(playerBatch, data, steamId, name, endTime, shuttingDown);
     }
+    FlushPlayerLogBatch(playerBatch, shuttingDown);
 
     delete snap;
 
