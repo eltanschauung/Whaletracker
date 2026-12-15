@@ -310,6 +310,7 @@ public void OnPluginStart()
     HookEvent("player_healed", Event_PlayerHealed, EventHookMode_Post);
     HookEvent("player_chargedeployed", Event_UberDeployed, EventHookMode_Post);
     HookEvent("teamplay_round_win", Event_RoundWin, EventHookMode_Post);
+    HookEvent("teamplay_round_active", Event_RestoreRoundStreaks, EventHookMode_PostNoCopy);
     HookEvent("teamplay_round_stalemate", Event_RoundPointsStalemate, EventHookMode_PostNoCopy);
     HookEvent("teamplay_round_start", Event_ResetMultikillAll, EventHookMode_PostNoCopy);
 
@@ -382,6 +383,7 @@ public void OnPluginStart()
 
 public void OnMapStart()
 {
+    g_StreaksFrozen = false;
     PrecacheSound(WT_AIRSHOT_SOUND, true);
     AddFileToDownloadsTable(WT_AIRSHOT_SOUND_DOWNLOAD);
     WhaleTracker_ResetJoinLeaderboardCache();
@@ -620,6 +622,7 @@ public void OnClientCookiesCached(int client)
 
 public void OnClientDisconnect(int client)
 {
+    g_RoundStreak[client] = 0;
     WhaleTracker_ResetPointsGainClient(client);
     ResetAirShotBroadcastState(client);
     ResetMultikillClient(client);

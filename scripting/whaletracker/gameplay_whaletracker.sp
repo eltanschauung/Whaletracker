@@ -24,9 +24,42 @@ int g_iRoundTopScoringScore = 0;
 
 public void Event_RoundWin(Event event, const char[] name, bool dontBroadcast)
 {
+    if (!g_StreaksFrozen && !GameRules_GetProp("m_bInWaitingForPlayers"))
+    {
+        for (int client = 1; client <= MaxClients; client++)
+        {
+            g_RoundStreak[client] = 0;
+            if (IsClientInGame(client) && !IsFakeClient(client)
+                && GetClientTeam(client) >= WT_TEAM_FIRST_PLAYING && IsPlayerAlive(client))
+                g_RoundStreak[client] = WhaleTracker_GetNativeKillstreak(client);
+        }
+        g_StreaksFrozen = true;
+    }
     AwardRoundTopScoringPlayerBonus();
     WhaleTracker_RecordRoundStatistics(event);
     WhaleTracker_PublishRoundPointsSnapshot();
+}
+
+public void Event_RestoreRoundStreaks(Event event, const char[] name, bool dontBroadcast)
+{
+    if (!g_StreaksFrozen)
+        return;
+
+    g_StreaksFrozen = false;
+    for (int client = 1; client <= MaxClients; client++)
+    {
+        int streak = g_RoundStreak[client];
+        if (streak <= 0 || !IsClientInGame(client) || !IsPlayerAlive(client)
+            || GetClientTeam(client) < WT_TEAM_FIRST_PLAYING)
+            continue;
+
+        SetEntProp(client, Prop_Send, "m_nStreaks", streak, _, 0);
+        WhaleTracker_SyncNativeKillstreak(client);
+        if (streak > 3 && GetRandomInt(1, 100) <= 15)
+        {
+            CPrintToChat(client, "{gold}[WhaleTracker]{default} Killstreaks are now preserved between rounds; yours is still {lightgreen}%d{default}! This reminder will only appear occasionally.", streak);
+        }
+    }
 }
 
 bool ShouldAwardTopScoringPlayerBonus()
@@ -293,6 +326,9 @@ public void OnCrossbowBoltTouch(int entity, int other)
 
 public void Event_PlayerDeath(Event event, const char[] name, bool dontBroadcast)
 {
+    if (g_StreaksFrozen || GameRules_GetRoundState() == RoundState_TeamWin)
+        return;
+
     int victim = GetClientOfUserId(event.GetInt("userid"));
     int attackerUserId = event.GetInt("attacker");
     int attacker = GetClientOfUserId(attackerUserId);
@@ -495,7 +531,7 @@ public Action OnTakeDamage(int victim, int &attacker, int &inflictor, float &dam
 
     // Self-damage must consume its contact marker too; otherwise a later
     // hitscan shot can inherit a rocket/grenade touch from this victim.
-    if (attacker == victim) return Plugin_Continue;
+    if (attacker == victim || g_StreaksFrozen) return Plugin_Continue;
     bool reflectBonusEligible = IsReflectBonusDamage(attacker, victim, inflictor);
 
     // Gate expensive tracking until an attacker has dealt enough damage and is not spectator.

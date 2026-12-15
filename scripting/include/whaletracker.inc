@@ -10,6 +10,11 @@ public void OnConfigsExecuted()
     RefreshServerFlags();
 }
 
+// Ignore native streak resets and extra kills during humiliation, including
+// when the online stats writer samples a player before the next freeze ends.
+bool g_StreaksFrozen;
+int g_RoundStreak[MAXPLAYERS + 1];
+
 int WhaleTracker_GetNativeKillstreak(int client)
 {
     if (client <= 0
@@ -19,6 +24,9 @@ int WhaleTracker_GetNativeKillstreak(int client)
     {
         return 0;
     }
+
+    if (g_StreaksFrozen)
+        return g_RoundStreak[client];
 
     return GetEntProp(client, Prop_Send, "m_nStreaks", _, 0);
 }
@@ -2385,7 +2393,7 @@ void RecordHeadshotEvent(int client)
 
 bool WhaleTracker_IsTrackingEnabled(int client)
 {
-    return (client > 0
+    return (!g_StreaksFrozen && client > 0
         && client <= MaxClients
         && !IsFakeClient(client)
         && GetClientTeam(client) > 1
