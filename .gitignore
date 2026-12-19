@@ -7,3 +7,13 @@ target/
 *.log
 *.pid
 .DS_Store
+
+# Local credentials, runtime caches and crash reports
+.env
+.env.*
+*.env
+!.env.example
+!.env.sample
+config.php
+cache/
+erl_crash.dump
